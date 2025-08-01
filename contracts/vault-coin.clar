@@ -292,3 +292,133 @@
     )
   )
 )
+
+;; Deposit additional BTC collateral to strengthen position
+(define-public (add-collateral (btc-amount uint))
+  (let (
+      (user tx-sender)
+      (position (unwrap! (map-get? positions user) ERR-POSITION-NOT-FOUND))
+    )
+    (begin
+      (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+      (asserts! (> btc-amount u0) ERR-INVALID-AMOUNT)
+      ;; Apply global interest before position modification
+      (accrue-global-interest)
+      ;; Update position with accrued interest and new collateral
+      (let (
+          (updated-position (accrue-position-interest user))
+          (new-debt (get debt updated-position))
+          (current-collateral (get collateral updated-position))
+          (new-collateral (+ current-collateral btc-amount))
+        )
+        (begin
+          ;; Update position with enhanced collateral
+          (map-set positions user {
+            collateral: new-collateral,
+            debt: new-debt,
+            last-update-block: stacks-block-height,
+          })
+          ;; Update system totals
+          (var-set total-collateral (+ (var-get total-collateral) btc-amount))
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+;; Repay outstanding debt and potentially close position
+(define-public (repay-debt (amount uint))
+  (let (
+      (user tx-sender)
+      (position (unwrap! (map-get? positions user) ERR-POSITION-NOT-FOUND))
+    )
+    (begin
+      (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+      (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+      ;; Apply global interest accrual
+      (accrue-global-interest)
+      ;; Process position with accumulated interest
+      (let (
+          (updated-position (accrue-position-interest user))
+          (current-debt (get debt updated-position))
+          (collateral (get collateral updated-position))
+          (repay-amount (if (> amount current-debt)
+            current-debt
+            amount
+          ))
+          (new-debt (- current-debt repay-amount))
+        )
+        (begin
+          (asserts! (<= repay-amount current-debt) ERR-INSUFFICIENT-DEBT)
+          ;; Burn synthetic USD tokens from user
+          (try! (ft-burn? vault-usd repay-amount user))
+          ;; Handle position closure or debt reduction
+          (if (is-eq new-debt u0)
+            ;; Full repayment: return collateral and close position
+            (begin
+              (map-delete positions user)
+              (var-set total-collateral (- (var-get total-collateral) collateral))
+            )
+            ;; Partial repayment: update position with reduced debt
+            (map-set positions user {
+              collateral: collateral,
+              debt: new-debt,
+              last-update-block: stacks-block-height,
+            })
+          )
+          ;; Update system debt metrics
+          (var-set total-debt (- (var-get total-debt) repay-amount))
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+;; Withdraw BTC collateral while maintaining safety ratios
+(define-public (withdraw-collateral (btc-amount uint))
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+    (asserts! (> btc-amount u0) ERR-INVALID-AMOUNT)
+    ;; Retrieve current BTC price for safety calculations
+    (let (
+        (btc-price (try! (get-current-price)))
+        (user tx-sender)
+      )
+      (begin
+        ;; Apply global interest accrual
+        (accrue-global-interest)
+        ;; Process position with interest and validate withdrawal
+        (let (
+            (updated-position (accrue-position-interest user))
+            (current-debt (get debt updated-position))
+            (current-collateral (get collateral updated-position))
+            (new-collateral (- current-collateral btc-amount))
+            (min-required-collateral (required-collateral current-debt btc-price))
+          )
+          (begin
+            (asserts! (<= btc-amount current-collateral)
+              ERR-INSUFFICIENT-COLLATERAL
+            )
+            (asserts!
+              (>= (collateral-value new-collateral btc-price)
+                min-required-collateral
+              )
+              ERR-UNDERCOLLATERALIZED
+            )
+            ;; Update position with reduced collateral
+            (map-set positions user {
+              collateral: new-collateral,
+              debt: current-debt,
+              last-update-block: stacks-block-height,
+            })
+            ;; Update system collateral total
+            (var-set total-collateral (- (var-get total-collateral) btc-amount))
+            (ok true)
+          )
+        )
+      )
+    )
+  )
+)
